@@ -87,6 +87,30 @@ func (f *partitionFSM) broadcastLocked() {
 }
 
 func (f *partitionFSM) Apply(_ uint64, payload []byte) ([]byte, error) {
+	// Fast-path binary FST1 append payload (avoids JSON+base64 overhead on produce hot path).
+	if len(payload) >= 4 && string(payload[:4]) == segMagic {
+		recs, err := DecodeRecordsBinary(payload)
+		if err != nil {
+			return nil, err
+		}
+		f.mu.Lock()
+		base := f.nextOffset
+		now := time.Now().UnixMilli()
+		for _, rec := range recs {
+			rec.Offset = f.nextOffset
+			if rec.TimestampMS == 0 {
+				rec.TimestampMS = now
+			}
+			f.hot = append(f.hot, rec)
+			f.nextOffset++
+		}
+		f.broadcastLocked()
+		f.mu.Unlock()
+		var out [8]byte
+		binary.LittleEndian.PutUint64(out[:], base)
+		return out[:], nil
+	}
+
 	var op partOp
 	if err := json.Unmarshal(payload, &op); err != nil {
 		return nil, err
@@ -180,6 +204,9 @@ type Broker struct {
 	mu            sync.RWMutex
 	topics        map[string]TopicConfig
 	partitions    map[string][]*partitionHandle
+	segCacheMu    sync.RWMutex
+	segCache      map[uint64][]Record // immutable BlobSeqID -> decoded records
+	segCacheMax   int
 	reqSeq        atomic.Uint64
 	totalProduced atomic.Uint64
 	totalConsumed atomic.Uint64
@@ -211,6 +238,8 @@ func Open(ctx context.Context, o Options) (*Broker, error) {
 		authFactory:  o.AuthFactory,
 		topics:       make(map[string]TopicConfig),
 		partitions:   make(map[string][]*partitionHandle),
+		segCache:     make(map[uint64][]Record),
+		segCacheMax:  128,
 	}
 	if err := b.recoverCatalog(ctx); err != nil {
 		return nil, err
@@ -265,7 +294,6 @@ func (b *Broker) openTopicPartitions(ctx context.Context, cfg TopicConfig) error
 			Authority:       auth,
 			StateMachine:    fsm,
 			MaxBatchOps:     512,
-			BatchLinger:     2 * time.Millisecond,
 			SegmentMaxBytes: 16 << 20,
 			ColdCheckpoints: cfg.AutoTierCold,
 		})
@@ -370,10 +398,7 @@ func (b *Broker) Produce(ctx context.Context, topic string, partition int, reque
 		return 0, 0, err
 	}
 
-	payload, err := json.Marshal(partOp{Kind: "append", Records: records})
-	if err != nil {
-		return 0, 0, err
-	}
+	payload := EncodeRecordsBinary(records)
 	_, reply, err := ph.engine.Submit(ctx, requestID, payload)
 	if err != nil {
 		return 0, 0, err
@@ -410,10 +435,7 @@ func (b *Broker) SealAndTierPartition(ctx context.Context, topic string, partiti
 	snapshotHot := append([]Record(nil), ph.fsm.hot...)
 	ph.fsm.mu.RUnlock()
 
-	raw, err := json.Marshal(snapshotHot)
-	if err != nil {
-		return nil, err
-	}
+	raw := EncodeRecordsBinary(snapshotHot)
 	tier := storage.TierHot
 	if coldTier && b.backend.HasColdTier() {
 		tier = storage.TierCold
@@ -424,6 +446,7 @@ func (b *Broker) SealAndTierPartition(ctx context.Context, topic string, partiti
 	if err != nil {
 		return nil, err
 	}
+	b.putSegCache(seqID, snapshotHot)
 
 	seg := SealedSegment{
 		BaseOffset:  snapshotHot[0].Offset,
@@ -487,25 +510,22 @@ func (b *Broker) Consume(ctx context.Context, topic string, partition int, offse
 			return nil, 0, err
 		}
 
-		// Read historical sealed segments from FStore (Hot or Cold EC Blobs) if needed.
+		// Read historical sealed segments from immutable cache or FStore (Hot or Cold EC Blobs).
 		if len(segs) > 0 {
 			var hist []Record
 			for _, seg := range segs {
-				raw, rerr := b.backend.ReadBlob(ctx, seg.Tier, seg.BlobSeqID)
+				segRecs, rerr := b.loadSealedSegment(ctx, seg)
 				if rerr != nil {
 					return nil, 0, fmt.Errorf("read sealed segment blob %d (%s): %w", seg.BlobSeqID, seg.Tier, rerr)
 				}
-				var segRecs []Record
-				if err := json.Unmarshal(raw, &segRecs); err != nil {
-					return nil, 0, err
-				}
-				for _, rec := range segRecs {
-					if rec.Offset >= offset {
-						hist = append(hist, rec)
-						if len(hist) >= limit {
-							break
-						}
+				// Binary search first record with Offset >= offset (O(log N)).
+				idx := sort.Search(len(segRecs), func(i int) bool { return segRecs[i].Offset >= offset })
+				if idx < len(segRecs) {
+					take := len(segRecs) - idx
+					if len(hist)+take > limit {
+						take = limit - len(hist)
 					}
+					hist = append(hist, segRecs[idx:idx+take]...)
 				}
 				if len(hist) >= limit {
 					break
@@ -540,6 +560,40 @@ func (b *Broker) Consume(ctx context.Context, topic string, partition int, offse
 			return nil, nextOffset, nil
 		}
 	}
+}
+
+func (b *Broker) putSegCache(seqID uint64, recs []Record) {
+	b.segCacheMu.Lock()
+	if len(b.segCache) >= b.segCacheMax {
+		clear(b.segCache)
+	}
+	b.segCache[seqID] = recs
+	b.segCacheMu.Unlock()
+}
+
+func (b *Broker) loadSealedSegment(ctx context.Context, seg SealedSegment) ([]Record, error) {
+	b.segCacheMu.RLock()
+	if recs, ok := b.segCache[seg.BlobSeqID]; ok {
+		b.segCacheMu.RUnlock()
+		return recs, nil
+	}
+	b.segCacheMu.RUnlock()
+
+	raw, err := b.backend.ReadBlob(ctx, seg.Tier, seg.BlobSeqID)
+	if err != nil {
+		return nil, err
+	}
+	var recs []Record
+	if len(raw) >= 4 && string(raw[:4]) == segMagic {
+		recs, err = DecodeRecordsBinary(raw)
+	} else {
+		err = json.Unmarshal(raw, &recs)
+	}
+	if err != nil {
+		return nil, err
+	}
+	b.putSegCache(seg.BlobSeqID, recs)
+	return recs, nil
 }
 
 func (b *Broker) cgGroup(group string) storage.Group {
