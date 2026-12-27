@@ -30,6 +30,8 @@ func main() {
 	fhaBootstrap := flag.Bool("fha-bootstrap", false, "bootstrap FHA group on startup")
 	retentionSweep := flag.Duration("retention-sweep", 30*time.Second, "retention GC sweep interval")
 	sessionTTL := flag.Duration("session-timeout", 30*time.Second, "consumer group heartbeat session timeout")
+	clusterMode := flag.Bool("cluster-mode", false, "enable multi-broker Rendezvous partition placement controller")
+	proxyToLeader := flag.Bool("proxy-to-leader", false, "transparently proxy non-leader HTTP requests to active leader")
 	authToken := flag.String("auth-token", os.Getenv("API_AUTH_TOKEN"), "optional Bearer/API-Key auth token")
 	rateRPS := flag.Float64("rate-limit-rps", 0, "optional per-tenant RPS rate limit (0=disabled)")
 	tlsCert := flag.String("tls-cert", "", "optional TLS cert file")
@@ -86,6 +88,8 @@ func main() {
 		AuthFactory:            authFactory,
 		SessionTimeout:         *sessionTTL,
 		RetentionSweepInterval: *retentionSweep,
+		ClusterMode:            *clusterMode,
+		ProxyToLeader:          *proxyToLeader,
 		HTTPConfig: httpx.Config{
 			Service:      "fstream_broker",
 			AuthToken:    *authToken,

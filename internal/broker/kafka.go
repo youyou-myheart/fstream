@@ -15,13 +15,18 @@ import (
 
 // Kafka API keys supported by the built-in Kafka Wire Protocol v0/v1 gateway.
 const (
-	KafkaAPIProduce      int16 = 0
-	KafkaAPIFetch        int16 = 1
-	KafkaAPIListOffsets  int16 = 2
-	KafkaAPIMetadata     int16 = 3
-	KafkaAPIOffsetCommit int16 = 8
-	KafkaAPIOffsetFetch  int16 = 9
-	KafkaAPIApiVersions  int16 = 18
+	KafkaAPIProduce         int16 = 0
+	KafkaAPIFetch           int16 = 1
+	KafkaAPIListOffsets     int16 = 2
+	KafkaAPIMetadata        int16 = 3
+	KafkaAPIOffsetCommit    int16 = 8
+	KafkaAPIOffsetFetch     int16 = 9
+	KafkaAPIFindCoordinator int16 = 10
+	KafkaAPIJoinGroup       int16 = 11
+	KafkaAPIHeartbeat       int16 = 12
+	KafkaAPILeaveGroup      int16 = 13
+	KafkaAPISyncGroup       int16 = 14
+	KafkaAPIApiVersions     int16 = 18
 )
 
 // KafkaServer exposes a Kafka binary TCP wire-protocol subset directly backed by *Broker.
@@ -172,6 +177,16 @@ func (ks *KafkaServer) dispatch(ctx context.Context, apiKey, apiVer int16, r *by
 		return ks.handleOffsetCommit(ctx, r)
 	case KafkaAPIOffsetFetch:
 		return ks.handleOffsetFetch(ctx, r)
+	case KafkaAPIFindCoordinator:
+		return ks.handleFindCoordinator(r)
+	case KafkaAPIJoinGroup:
+		return ks.handleJoinGroup(ctx, r)
+	case KafkaAPIHeartbeat:
+		return ks.handleHeartbeat(ctx, r)
+	case KafkaAPILeaveGroup:
+		return ks.handleLeaveGroup(ctx, r)
+	case KafkaAPISyncGroup:
+		return ks.handleSyncGroup(ctx, r)
 	default:
 		var out bytes.Buffer
 		_ = binary.Write(&out, binary.BigEndian, int16(35)) // UNSUPPORTED_VERSION
@@ -189,6 +204,11 @@ func (ks *KafkaServer) handleApiVersions() []byte {
 		{KafkaAPIMetadata, 0, 1},
 		{KafkaAPIOffsetCommit, 0, 2},
 		{KafkaAPIOffsetFetch, 0, 2},
+		{KafkaAPIFindCoordinator, 0, 1},
+		{KafkaAPIJoinGroup, 0, 1},
+		{KafkaAPIHeartbeat, 0, 1},
+		{KafkaAPILeaveGroup, 0, 1},
+		{KafkaAPISyncGroup, 0, 1},
 		{KafkaAPIApiVersions, 0, 2},
 	}
 	_ = binary.Write(&out, binary.BigEndian, int32(len(supported)))
@@ -489,5 +509,130 @@ func (ks *KafkaServer) handleOffsetFetch(ctx context.Context, r *bytes.Reader) [
 			}
 		}
 	}
+	return out.Bytes()
+}
+
+func (ks *KafkaServer) handleFindCoordinator(r *bytes.Reader) []byte {
+	_, _ = readKafkaString(r) // coordinator_key
+	var out bytes.Buffer
+	_ = binary.Write(&out, binary.BigEndian, int16(0))  // error_code
+	_ = binary.Write(&out, binary.BigEndian, int32(1))  // node_id
+	writeKafkaString(&out, ks.host)                     // host
+	_ = binary.Write(&out, binary.BigEndian, ks.port)   // port
+	return out.Bytes()
+}
+
+func (ks *KafkaServer) handleJoinGroup(ctx context.Context, r *bytes.Reader) []byte {
+	groupID, _ := readKafkaString(r)
+	var sessionTimeoutMS int32
+	_ = binary.Read(r, binary.BigEndian, &sessionTimeoutMS)
+	memberID, _ := readKafkaString(r)
+	_, _ = readKafkaString(r) // protocol_type
+	var protoCount int32
+	_ = binary.Read(r, binary.BigEndian, &protoCount)
+	topic := ""
+	for i := int32(0); i < protoCount; i++ {
+		_, _ = readKafkaString(r) // protocol name
+		meta, _ := readKafkaBytes(r)
+		if topic == "" && len(meta) > 0 {
+			// Kafka ConsumerProtocolSubscription v0: version(2B) + topics_count(4B) + topic_str
+			mr := bytes.NewReader(meta)
+			var ver int16
+			var tc int32
+			if binary.Read(mr, binary.BigEndian, &ver) == nil && binary.Read(mr, binary.BigEndian, &tc) == nil && tc > 0 {
+				topic, _ = readKafkaString(mr)
+			}
+		}
+	}
+	if memberID == "" {
+		memberID = fmt.Sprintf("kafka-m-%d", time.Now().UnixNano())
+	}
+	if topic == "" {
+		if topics := ks.broker.ListTopics(); len(topics) > 0 {
+			topic = topics[0].Name
+		}
+	}
+	st, err := ks.broker.JoinGroup(ctx, groupID, memberID, topic)
+	var out bytes.Buffer
+	if err != nil {
+		_ = binary.Write(&out, binary.BigEndian, int16(15)) // GROUP_COORDINATOR_NOT_AVAILABLE
+		_ = binary.Write(&out, binary.BigEndian, int32(-1))
+		writeKafkaString(&out, "")
+		writeKafkaString(&out, "")
+		writeKafkaString(&out, memberID)
+		_ = binary.Write(&out, binary.BigEndian, int32(0))
+		return out.Bytes()
+	}
+	_ = binary.Write(&out, binary.BigEndian, int16(0))
+	_ = binary.Write(&out, binary.BigEndian, int32(st.Generation))
+	writeKafkaString(&out, "sticky")
+	writeKafkaString(&out, memberID) // leader_id
+	writeKafkaString(&out, memberID) // member_id
+	_ = binary.Write(&out, binary.BigEndian, int32(len(st.Members)))
+	for m := range st.Members {
+		writeKafkaString(&out, m)
+		writeKafkaBytes(&out, []byte{})
+	}
+	return out.Bytes()
+}
+
+func (ks *KafkaServer) handleHeartbeat(ctx context.Context, r *bytes.Reader) []byte {
+	groupID, _ := readKafkaString(r)
+	var gen int32
+	_ = binary.Read(r, binary.BigEndian, &gen)
+	memberID, _ := readKafkaString(r)
+	_, err := ks.broker.Heartbeat(ctx, groupID, memberID)
+	var out bytes.Buffer
+	if err != nil {
+		_ = binary.Write(&out, binary.BigEndian, int16(25)) // UNKNOWN_MEMBER_ID
+	} else {
+		_ = binary.Write(&out, binary.BigEndian, int16(0))
+	}
+	return out.Bytes()
+}
+
+func (ks *KafkaServer) handleLeaveGroup(ctx context.Context, r *bytes.Reader) []byte {
+	groupID, _ := readKafkaString(r)
+	memberID, _ := readKafkaString(r)
+	_, err := ks.broker.LeaveGroup(ctx, groupID, memberID)
+	var out bytes.Buffer
+	if err != nil {
+		_ = binary.Write(&out, binary.BigEndian, int16(25))
+	} else {
+		_ = binary.Write(&out, binary.BigEndian, int16(0))
+	}
+	return out.Bytes()
+}
+
+func (ks *KafkaServer) handleSyncGroup(ctx context.Context, r *bytes.Reader) []byte {
+	groupID, _ := readKafkaString(r)
+	var gen int32
+	_ = binary.Read(r, binary.BigEndian, &gen)
+	memberID, _ := readKafkaString(r)
+	st, err := ks.broker.GroupState(ctx, groupID)
+	var out bytes.Buffer
+	if err != nil {
+		_ = binary.Write(&out, binary.BigEndian, int16(25))
+		writeKafkaBytes(&out, []byte{})
+		return out.Bytes()
+	}
+	// Encode Kafka ConsumerProtocolAssignment v0: version(2B) + topic_count(4B) + topic + part_count(4B) + parts + user_data
+	var assign bytes.Buffer
+	_ = binary.Write(&assign, binary.BigEndian, int16(0))
+	parts := st.Assignments[memberID]
+	if st.Topic != "" {
+		_ = binary.Write(&assign, binary.BigEndian, int32(1))
+		writeKafkaString(&assign, st.Topic)
+		_ = binary.Write(&assign, binary.BigEndian, int32(len(parts)))
+		for _, p := range parts {
+			_ = binary.Write(&assign, binary.BigEndian, int32(p))
+		}
+	} else {
+		_ = binary.Write(&assign, binary.BigEndian, int32(0))
+	}
+	writeKafkaBytes(&assign, []byte{})
+
+	_ = binary.Write(&out, binary.BigEndian, int16(0))
+	writeKafkaBytes(&out, assign.Bytes())
 	return out.Bytes()
 }

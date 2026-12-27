@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -228,13 +229,16 @@ type sealTask struct {
 // Async Hot-to-Cold EC Segment Tiering, TTL/Byte Retention GC, Sticky Consumer Groups,
 // Multi-Broker Leader Redirects, and FST2 Indexed Cold Segment Reads.
 type Broker struct {
-	backend      storage.Backend
-	catalogGroup storage.Group
-	nodeID       string
-	address      string
-	authFactory  func(domain string) (authority.Authority, error)
-	sessionTTLMS int64
-	mw           *httpx.Middleware
+	backend       storage.Backend
+	catalogGroup  storage.Group
+	nodeID        string
+	address       string
+	authFactory   func(domain string) (authority.Authority, error)
+	sessionTTLMS  int64
+	clusterMode   bool
+	proxyToLeader bool
+	brokerTTLMS   int64
+	mw            *httpx.Middleware
 
 	mu            sync.RWMutex
 	topics        map[string]TopicConfig
@@ -259,6 +263,10 @@ type Options struct {
 	SegCacheMaxBytes       int64                                            // default 64 MiB
 	SessionTimeout         time.Duration                                    // consumer group heartbeat TTL (default 30s)
 	RetentionSweepInterval time.Duration                                    // periodic retention GC (0 = manual)
+	ClusterMode            bool                                             // enable multi-broker Rendezvous partition ownership
+	ProxyToLeader          bool                                             // transparently reverse-proxy non-leader HTTP calls instead of 307
+	BrokerTTL              time.Duration                                    // cluster broker heartbeat TTL (default 15s)
+	ReconcileInterval      time.Duration                                    // cluster rebalance poll interval (default 2s in ClusterMode)
 	HTTPConfig             httpx.Config
 }
 
@@ -281,25 +289,57 @@ func Open(ctx context.Context, o Options) (*Broker, error) {
 	if o.SessionTimeout <= 0 {
 		o.SessionTimeout = 30 * time.Second
 	}
+	if o.BrokerTTL <= 0 {
+		o.BrokerTTL = 15 * time.Second
+	}
 	if o.HTTPConfig.Service == "" {
 		o.HTTPConfig.Service = "fstream_broker"
 	}
 	b := &Broker{
-		backend:      o.Backend,
-		catalogGroup: o.Backend.Group([]byte("fstream-catalog")),
-		nodeID:       o.NodeID,
-		address:      o.Address,
-		authFactory:  o.AuthFactory,
-		sessionTTLMS: o.SessionTimeout.Milliseconds(),
-		mw:           httpx.NewMiddleware(o.HTTPConfig),
-		topics:       make(map[string]TopicConfig),
-		partitions:   make(map[string][]*partitionHandle),
-		segCache:     lru.New[uint64, []Record](o.SegCacheMaxItems, o.SegCacheMaxBytes),
-		sealCh:       make(chan sealTask, 256),
-		stopCh:       make(chan struct{}),
+		backend:       o.Backend,
+		catalogGroup:  o.Backend.Group([]byte("fstream-catalog")),
+		nodeID:        o.NodeID,
+		address:       o.Address,
+		authFactory:   o.AuthFactory,
+		sessionTTLMS:  o.SessionTimeout.Milliseconds(),
+		clusterMode:   o.ClusterMode,
+		proxyToLeader: o.ProxyToLeader,
+		brokerTTLMS:   o.BrokerTTL.Milliseconds(),
+		mw:            httpx.NewMiddleware(o.HTTPConfig),
+		topics:        make(map[string]TopicConfig),
+		partitions:    make(map[string][]*partitionHandle),
+		segCache:      lru.New[uint64, []Record](o.SegCacheMaxItems, o.SegCacheMaxBytes),
+		sealCh:        make(chan sealTask, 256),
+		stopCh:        make(chan struct{}),
 	}
-	if err := b.recoverCatalog(ctx); err != nil {
-		return nil, err
+	if o.ClusterMode {
+		if err := b.ReconcileCluster(ctx); err != nil {
+			return nil, err
+		}
+		interval := o.ReconcileInterval
+		if interval <= 0 {
+			interval = 2 * time.Second
+		}
+		b.wg.Add(1)
+		go func() {
+			defer b.wg.Done()
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			for {
+				select {
+				case <-b.stopCh:
+					return
+				case <-t.C:
+					rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = b.ReconcileCluster(rctx)
+					cancel()
+				}
+			}
+		}()
+	} else {
+		if err := b.recoverCatalog(ctx); err != nil {
+			return nil, err
+		}
 	}
 	b.wg.Add(1)
 	go b.asyncSealLoop()
@@ -372,44 +412,16 @@ func (b *Broker) recoverCatalog(ctx context.Context) error {
 }
 
 func (b *Broker) openTopicPartitions(ctx context.Context, cfg TopicConfig) error {
+	if b.clusterMode {
+		return b.ReconcileCluster(ctx)
+	}
 	handles := make([]*partitionHandle, cfg.Partitions)
 	for p := 0; p < cfg.Partitions; p++ {
-		domain := fmt.Sprintf("fstream-%s-p%d", cfg.Name, p)
-		var auth authority.Authority
-		var err error
-		if b.authFactory != nil {
-			auth, err = b.authFactory(domain)
-			if err != nil {
-				return err
-			}
-		} else {
-			auth = authority.NewKV(authority.KVOptions{
-				Backend: b.backend,
-				Domain:  domain,
-				OwnerID: b.nodeID,
-				Address: b.address,
-			})
-		}
-		fsm := newPartitionFSM()
-		eng, err := rsm.Open(ctx, rsm.Options{
-			Domain:          domain,
-			Backend:         b.backend,
-			Authority:       auth,
-			StateMachine:    fsm,
-			MaxBatchOps:     512,
-			SegmentMaxBytes: 16 << 20,
-			ColdCheckpoints: cfg.AutoTierCold,
-		})
+		ph, err := b.openSinglePartition(ctx, cfg, p)
 		if err != nil {
 			return err
 		}
-		handles[p] = &partitionHandle{
-			topic:  cfg.Name,
-			id:     p,
-			cfg:    cfg,
-			fsm:    fsm,
-			engine: eng,
-		}
+		handles[p] = ph
 	}
 	b.mu.Lock()
 	b.topics[cfg.Name] = cfg
@@ -469,6 +481,9 @@ func (b *Broker) getPartition(topic string, partition int) (*partitionHandle, er
 	}
 	if partition < 0 || partition >= len(parts) {
 		return nil, fmt.Errorf("partition %d out of range [0,%d)", partition, len(parts))
+	}
+	if parts[partition] == nil {
+		return nil, authority.ErrNotLeader
 	}
 	return parts[partition], nil
 }
@@ -1160,9 +1175,16 @@ func (b *Broker) Close(ctx context.Context) error {
 	b.mu.Lock()
 	all := make([]*partitionHandle, 0)
 	for _, parts := range b.partitions {
-		all = append(all, parts...)
+		for _, ph := range parts {
+			if ph != nil {
+				all = append(all, ph)
+			}
+		}
 	}
 	b.mu.Unlock()
+	if b.clusterMode {
+		_ = b.DeregisterBroker(ctx)
+	}
 	var firstErr error
 	for _, ph := range all {
 		if err := ph.engine.Close(ctx); err != nil && firstErr == nil {
@@ -1184,7 +1206,11 @@ func (b *Broker) SimulateCrash() {
 	b.mu.Lock()
 	all := make([]*partitionHandle, 0)
 	for _, parts := range b.partitions {
-		all = append(all, parts...)
+		for _, ph := range parts {
+			if ph != nil {
+				all = append(all, ph)
+			}
+		}
 	}
 	b.mu.Unlock()
 	for _, ph := range all {
@@ -1192,19 +1218,23 @@ func (b *Broker) SimulateCrash() {
 	}
 }
 
-func (b *Broker) writeLeaderRedirectOrError(w http.ResponseWriter, r *http.Request, topic string, p int, err error, fallbackCode int) {
+func (b *Broker) writeLeaderRedirectOrError(w http.ResponseWriter, r *http.Request, topic string, p int, err error, fallbackCode int, bodyBytes []byte) {
 	if errors.Is(err, authority.ErrNotLeader) || errors.Is(err, authority.ErrStaleTerm) || errors.Is(err, storage.ErrConflict) {
-		if ph, perr := b.getPartition(topic, p); perr == nil {
-			if info, ok, lerr := ph.engine.LeaderInfo(r.Context()); lerr == nil && ok && info.Address != "" && info.Address != b.address {
-				target := info.Address
-				if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
-					target = "http://" + target
+		leaderAddr := b.findLeaderAddress(r.Context(), topic, p)
+		if leaderAddr != "" && leaderAddr != b.address {
+			if b.proxyToLeader && r.Header.Get("X-FStream-Forwarded-By") == "" {
+				if b.proxyHTTPRequest(w, r, leaderAddr, bodyBytes) {
+					return
 				}
-				w.Header().Set("X-FStream-Leader", info.Address)
-				w.Header().Set("Location", target+r.URL.RequestURI())
-				w.WriteHeader(http.StatusTemporaryRedirect)
-				return
 			}
+			target := leaderAddr
+			if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+				target = "http://" + target
+			}
+			w.Header().Set("X-FStream-Leader", leaderAddr)
+			w.Header().Set("Location", target+r.URL.RequestURI())
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
 		}
 	}
 	http.Error(w, err.Error(), fallbackCode)
@@ -1244,13 +1274,34 @@ func (b *Broker) Handler() http.Handler {
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(out)
 	})
+	mux.HandleFunc("GET /v1/cluster/brokers", func(w http.ResponseWriter, r *http.Request) {
+		live, err := b.LiveBrokers(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"brokers": live})
+	})
+	mux.HandleFunc("GET /v1/cluster/placement", func(w http.ResponseWriter, r *http.Request) {
+		pm, err := b.PlacementMap(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"placement": pm})
+	})
 	mux.HandleFunc("POST /v1/topics/{topic}/produce", func(w http.ResponseWriter, r *http.Request) {
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		var req struct {
 			Partition *int     `json:"partition,omitempty"`
 			RequestID string   `json:"request_id,omitempty"`
 			Records   []Record `json:"records"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.Unmarshal(rawBody, &req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -1262,10 +1313,16 @@ func (b *Broker) Handler() http.Handler {
 		part, base, err := b.Produce(r.Context(), topic, p, req.RequestID, req.Records)
 		if err != nil {
 			rp := p
+			if rp < 0 && len(req.Records) > 0 {
+				b.mu.RLock()
+				n := len(b.partitions[topic])
+				b.mu.RUnlock()
+				rp = routePartition(req.Records[0].Key, n)
+			}
 			if rp < 0 {
 				rp = 0
 			}
-			b.writeLeaderRedirectOrError(w, r, topic, rp, err, http.StatusBadRequest)
+			b.writeLeaderRedirectOrError(w, r, topic, rp, err, http.StatusBadRequest, rawBody)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1287,7 +1344,7 @@ func (b *Broker) Handler() http.Handler {
 		topic := r.PathValue("topic")
 		recs, highWatermark, err := b.Consume(r.Context(), topic, p, off, limit, time.Duration(waitMS)*time.Millisecond)
 		if err != nil {
-			b.writeLeaderRedirectOrError(w, r, topic, p, err, http.StatusNotFound)
+			b.writeLeaderRedirectOrError(w, r, topic, p, err, http.StatusNotFound, nil)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{

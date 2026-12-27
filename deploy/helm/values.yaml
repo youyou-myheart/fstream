@@ -1,0 +1,18 @@
+replicaCount: 3
+image:
+  repository: ghcr.io/youyou-myheart/fstream
+  tag: "0.3.0"
+  pullPolicy: IfNotPresent
+
+fstore:
+  master: "fstore-master:8100"
+  hotPool: "default"
+  coldPool: "ec_cold"
+
+broker:
+  httpPort: 9200
+  kafkaPort: 9092
+  clusterMode: true
+  proxyToLeader: true
+  retentionSweep: "30s"
+  sessionTimeout: "30s"

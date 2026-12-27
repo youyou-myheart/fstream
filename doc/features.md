@@ -28,3 +28,13 @@
 - **Consumer Group 生产化升级**：新增 `Heartbeat` / `LeaveGroup` API、Session 超时自动剔除与 **Sticky 粘性 Rebalance**；将各分区 Offset 拆分为独立子 Key（`offset/<topic>/<partition>`），彻底消除跨分区并发提交 CAS 冲突。
 - **延时消息、DLQ 与按时间戳 Seek**：支持 `Record.DeliverAtMS` 延时可见、`SendToDLQ()` 死信路由及 `OffsetForTime()`（`GET .../offset-for-time`）。
 - **多 Broker 路由重定向 + SSE 实时流 + Kafka TCP 线协议**：非 Leader 节点自动查询 `LeaderInfo` 返回 `307 Temporary Redirect` + `X-FStream-Leader`；新增 `GET .../subscribe` SSE 实时推送；新增内置 Kafka 二进制 TCP 协议网关（`--kafka-listen=:9092`，支持 `ApiVersions`/`Metadata`/`Produce`/`Fetch`/`ListOffsets`/`OffsetCommit`/`OffsetFetch`）；CLI 支持 `--authority=fha`、`httpx` 鉴权限流与 `Dockerfile`/`docker-compose.yml`。
+
+
+---
+
+## v0.3.0 多节点集群调度、透明代理、完整 Kafka 消费组协议与 Helm
+
+- **多 Broker 分区调度控制器（`ClusterMode`）**：Broker 在 FMeta `fstream-cluster` 注册心跳，基于 Rendezvous 一致性哈希自动划分分区归属，仅对所属分区 Campaign 成主；节点扩缩容或宕机时自动最小化迁移接管，暴露 `GET /v1/cluster/brokers` 与 `GET /v1/cluster/placement`。
+- **透明反向代理转发（`ProxyToLeader`）**：非主节点可将收到的 HTTP `Produce`/`Consume` 请求透明反向代理至当前主节点（带 `X-FStream-Proxied-To` 响应头），免去客户端处理 `307` 重定向。
+- **完整 Kafka Consumer Group 线协议**：`KafkaServer` 补齐 `FindCoordinator (10)`、`JoinGroup (11)`、`Heartbeat (12)`、`LeaveGroup (13)`、`SyncGroup (14)`，共支持 12 个标准 Kafka API。
+- **Kubernetes Helm Chart**：新增 `deploy/helm/` StatefulSet 部署模板。

@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}-fstream
+spec:
+  serviceName: {{ .Release.Name }}-fstream
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-fstream
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-fstream
+    spec:
+      containers:
+        - name: fstream-broker
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          args:
+            - "--listen=:{{ .Values.broker.httpPort }}"
+            - "--kafka-listen=:{{ .Values.broker.kafkaPort }}"
+            - "--cluster-mode={{ .Values.broker.clusterMode }}"
+            - "--proxy-to-leader={{ .Values.broker.proxyToLeader }}"
+            - "--retention-sweep={{ .Values.broker.retentionSweep }}"
+            - "--session-timeout={{ .Values.broker.sessionTimeout }}"
+            - "--fstore-master={{ .Values.fstore.master }}"
+            - "--fstore-hot-pool={{ .Values.fstore.hotPool }}"
+            - "--fstore-cold-pool={{ .Values.fstore.coldPool }}"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: http
+              containerPort: {{ .Values.broker.httpPort }}
+            - name: kafka
+              containerPort: {{ .Values.broker.kafkaPort }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.broker.httpPort }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-fstream
+spec:
+  clusterIP: None
+  selector:
+    app: {{ .Release.Name }}-fstream
+  ports:
+    - name: http
+      port: {{ .Values.broker.httpPort }}
+    - name: kafka
+      port: {{ .Values.broker.kafkaPort }}
