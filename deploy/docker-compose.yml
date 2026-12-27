@@ -1,0 +1,18 @@
+services:
+  fstream-broker:
+    build: ..
+    command:
+      - "--listen=:9200"
+      - "--kafka-listen=:9092"
+      - "--node-id=fstream-1"
+      - "--retention-sweep=30s"
+      - "--session-timeout=30s"
+    environment:
+      - FSTORE_MASTER=${FSTORE_MASTER:-}
+      - FSTORE_HOT_POOL=${FSTORE_HOT_POOL:-}
+      - FSTORE_COLD_POOL=${FSTORE_COLD_POOL:-}
+      - API_AUTH_TOKEN=${API_AUTH_TOKEN:-}
+    ports:
+      - "9200:9200"
+      - "9092:9092"
+    restart: unless-stopped

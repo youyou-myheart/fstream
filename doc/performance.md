@@ -20,3 +20,14 @@
 
 ## 三、真实 9 节点 FStore 集群联调结果
 - 真实 `fstream-broker (-tags="fstore fha")` 接入 9 节点 FStore（Hot + Cold 双 Pool），完成建 Topic、8 条顺序写入触发自动冷分层、Consumer Group 偏移提交、`SIGKILL` 进程强杀与新节点重启，全量 8 条消息与偏移 `8` 100% 零丢数恢复。
+
+
+---
+
+## v2 实测结果（Apple M1, Go 1.24.4）
+
+| 基准项 | v2 实测 | 内存/分配 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `BenchmarkFStreamProduceBatch-8` | `14,064 ns/op` | `219,097 B / 21 allocs` | 准入吞吐 `787,563 rec/s`（异步 Seal 不阻塞写路径） |
+| `BenchmarkFStreamConsumeColdSegment-8` | `3,212 ns/op` | `11,968 B / 8 allocs` | 字节预算 LRU 缓存命中，0 ReadBlob RPC |
+| `BenchmarkFST2SparseIndexRangeRead-8` | `22,389 ns/op` | `135,603 B / 38 allocs` | 512 条压缩冷段中按稀疏索引精准 Range-Read 16 条 |

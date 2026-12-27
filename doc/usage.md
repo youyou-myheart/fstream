@@ -49,3 +49,23 @@ curl -s http://127.0.0.1:9200/v1/groups/cg1/offsets
 ## 三、监控与探针
 - 健康检查：`GET /healthz`
 - Prometheus 指标：`GET /metrics`（`fstream_produced_records_total`、`fstream_consumed_records_total`、`fstream_cold_tiered_segments_total`）
+
+
+---
+
+## v2 Kafka 网关、FHA 与容器部署
+
+```bash
+# 同时启用 HTTP API (:9200) + Kafka Wire Protocol (:9092) + 定期 Retention 回收
+./bin/fstream-broker \
+  --listen=:9200 --kafka-listen=:9092 --node-id=fstream-1 \
+  --fstore-master=127.0.0.1:8100 --fstore-hot-pool=default --fstore-cold-pool=ec_cold \
+  --retention-sweep=30s --session-timeout=30s
+
+# 使用 5-voter 原生 FHA Paxos 作为分片高可用权威层（需 Linux -tags="fstore fha" 构建）
+./bin/fstream-broker \
+  --authority=fha --fha-shard=101 --fha-voters=v1,v2,v3,v4,v5 --fha-bootstrap=true
+
+# Docker Compose 启动
+docker compose -f deploy/docker-compose.yml up --build
+```

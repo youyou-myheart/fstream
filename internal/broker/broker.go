@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/youyou-myheart/fstore-rsm/pkg/authority"
+	"github.com/youyou-myheart/fstore-rsm/pkg/httpx"
+	"github.com/youyou-myheart/fstore-rsm/pkg/lru"
 	"github.com/youyou-myheart/fstore-rsm/pkg/rsm"
 	"github.com/youyou-myheart/fstore-rsm/pkg/storage"
 )
@@ -24,6 +26,7 @@ import (
 type Record struct {
 	Offset      uint64            `json:"offset"`
 	TimestampMS int64             `json:"timestamp_ms"`
+	DeliverAtMS int64             `json:"deliver_at_ms,omitempty"` // optional delayed visibility timestamp
 	Key         []byte            `json:"key,omitempty"`
 	Value       []byte            `json:"value"`
 	Headers     map[string]string `json:"headers,omitempty"`
@@ -31,35 +34,43 @@ type Record struct {
 
 // SealedSegment points to an immutable historical segment Blob in FStore (Hot or Cold EC).
 type SealedSegment struct {
-	BaseOffset  uint64       `json:"base_offset"`
-	EndOffset   uint64       `json:"end_offset"` // inclusive
-	BlobSeqID   uint64       `json:"blob_seq_id"`
-	Tier        storage.Tier `json:"tier"`
-	ByteLength  uint64       `json:"byte_length"`
-	RecordCount int          `json:"record_count"`
+	BaseOffset    uint64       `json:"base_offset"`
+	EndOffset     uint64       `json:"end_offset"` // inclusive
+	MinTS         int64        `json:"min_ts,omitempty"`
+	MaxTS         int64        `json:"max_ts,omitempty"`
+	BlobSeqID     uint64       `json:"blob_seq_id"`
+	Tier          storage.Tier `json:"tier"`
+	ByteLength    uint64       `json:"byte_length"`
+	RecordCount   int          `json:"record_count"`
+	SealedUnixMS  int64        `json:"sealed_unix_ms,omitempty"`
 }
 
 type TopicConfig struct {
-	Name          string `json:"name"`
-	Partitions    int    `json:"partitions"`
-	SealRecords   int    `json:"seal_records,omitempty"` // seal hot records into immutable segment blob
-	AutoTierCold  bool   `json:"auto_tier_cold,omitempty"`
-	CreatedUnixMS int64  `json:"created_unix_ms"`
+	Name           string `json:"name"`
+	Partitions     int    `json:"partitions"`
+	SealRecords    int    `json:"seal_records,omitempty"`    // trigger async hot->cold segment sealing
+	AutoTierCold   bool   `json:"auto_tier_cold,omitempty"`
+	RetentionMS    int64  `json:"retention_ms,omitempty"`    // drop sealed segments older than TTL (0=forever)
+	RetentionBytes int64  `json:"retention_bytes,omitempty"` // drop oldest sealed segments exceeding cap (0=unlimited)
+	CreatedUnixMS  int64  `json:"created_unix_ms"`
 }
 
-// ConsumerGroupState tracks membership, generation, partition assignment, and committed offsets.
+// ConsumerGroupState tracks membership, generation, sticky partition assignment, and committed offsets.
 type ConsumerGroupState struct {
-	Group       string            `json:"group"`
-	Generation  uint64            `json:"generation"`
-	Members     map[string]int64  `json:"members"`     // memberID -> last heartbeat unix ms
-	Assignments map[string][]int  `json:"assignments"` // memberID -> partition IDs
-	Offsets     map[string]uint64 `json:"offsets"`     // "topic:partition" -> next offset to consume
+	Group            string            `json:"group"`
+	Topic            string            `json:"topic,omitempty"`
+	Generation       uint64            `json:"generation"`
+	SessionTimeoutMS int64             `json:"session_timeout_ms,omitempty"`
+	Members          map[string]int64  `json:"members"`     // memberID -> last heartbeat unix ms
+	Assignments      map[string][]int  `json:"assignments"` // memberID -> partition IDs
+	Offsets          map[string]uint64 `json:"offsets"`     // "topic:partition" -> next offset to consume
 }
 
 type partOp struct {
-	Kind    string         `json:"kind"` // "append" | "seal"
-	Records []Record       `json:"records,omitempty"`
-	Segment *SealedSegment `json:"segment,omitempty"`
+	Kind           string         `json:"kind"` // "append" | "seal" | "trim"
+	Records        []Record       `json:"records,omitempty"`
+	Segment        *SealedSegment `json:"segment,omitempty"`
+	TrimBeforeBlob []uint64       `json:"trim_blobs,omitempty"`
 }
 
 type partSnapshot struct {
@@ -141,7 +152,6 @@ func (f *partitionFSM) Apply(_ uint64, payload []byte) ([]byte, error) {
 		}
 		seg := *op.Segment
 		f.segments = append(f.segments, seg)
-		// Drop sealed records from hot RAM ring (they are now served from FStore Frozen/EC Blob).
 		cut := 0
 		for cut < len(f.hot) && f.hot[cut].Offset <= seg.EndOffset {
 			cut++
@@ -150,6 +160,21 @@ func (f *partitionFSM) Apply(_ uint64, payload []byte) ([]byte, error) {
 			f.hot = append([]Record(nil), f.hot[cut:]...)
 		}
 		return nil, nil
+
+	case "trim":
+		drop := make(map[uint64]bool, len(op.TrimBeforeBlob))
+		for _, id := range op.TrimBeforeBlob {
+			drop[id] = true
+		}
+		kept := f.segments[:0]
+		for _, seg := range f.segments {
+			if !drop[seg.BlobSeqID] {
+				kept = append(kept, seg)
+			}
+		}
+		f.segments = append([]SealedSegment(nil), kept...)
+		return nil, nil
+
 	default:
 		return nil, fmt.Errorf("unknown partition op %q", op.Kind)
 	}
@@ -185,39 +210,56 @@ func (f *partitionFSM) Restore(_ uint64, snap []byte) error {
 }
 
 type partitionHandle struct {
-	topic  string
-	id     int
-	cfg    TopicConfig
-	fsm    *partitionFSM
-	engine *rsm.Engine
+	topic   string
+	id      int
+	cfg     TopicConfig
+	fsm     *partitionFSM
+	engine  *rsm.Engine
+	sealing atomic.Bool // deduplicates async background seal requests
+}
+
+type sealTask struct {
+	topic     string
+	partition int
+	coldTier  bool
 }
 
 // Broker manages Topics, Partitions (each backed by an independent fstore-rsm Engine),
-// Hot-to-Cold EC Segment Tiering, and FMeta Consumer Groups.
+// Async Hot-to-Cold EC Segment Tiering, TTL/Byte Retention GC, Sticky Consumer Groups,
+// Multi-Broker Leader Redirects, and FST2 Indexed Cold Segment Reads.
 type Broker struct {
 	backend      storage.Backend
 	catalogGroup storage.Group
 	nodeID       string
 	address      string
 	authFactory  func(domain string) (authority.Authority, error)
+	sessionTTLMS int64
+	mw           *httpx.Middleware
 
 	mu            sync.RWMutex
 	topics        map[string]TopicConfig
 	partitions    map[string][]*partitionHandle
-	segCacheMu    sync.RWMutex
-	segCache      map[uint64][]Record // immutable BlobSeqID -> decoded records
-	segCacheMax   int
+	segCache      *lru.Cache[uint64, []Record]
+	sealCh        chan sealTask
+	stopCh        chan struct{}
+	wg            sync.WaitGroup
 	reqSeq        atomic.Uint64
 	totalProduced atomic.Uint64
 	totalConsumed atomic.Uint64
 	totalTiered   atomic.Uint64
+	totalTrimmed  atomic.Uint64
 }
 
 type Options struct {
-	Backend     storage.Backend
-	NodeID      string
-	Address     string
-	AuthFactory func(domain string) (authority.Authority, error) // optional custom FHA factory
+	Backend                storage.Backend
+	NodeID                 string
+	Address                string
+	AuthFactory            func(domain string) (authority.Authority, error) // optional custom FHA factory
+	SegCacheMaxItems       int                                              // default 128
+	SegCacheMaxBytes       int64                                            // default 64 MiB
+	SessionTimeout         time.Duration                                    // consumer group heartbeat TTL (default 30s)
+	RetentionSweepInterval time.Duration                                    // periodic retention GC (0 = manual)
+	HTTPConfig             httpx.Config
 }
 
 func Open(ctx context.Context, o Options) (*Broker, error) {
@@ -230,21 +272,82 @@ func Open(ctx context.Context, o Options) (*Broker, error) {
 	if o.Address == "" {
 		o.Address = "127.0.0.1:9200"
 	}
+	if o.SegCacheMaxItems <= 0 {
+		o.SegCacheMaxItems = 128
+	}
+	if o.SegCacheMaxBytes <= 0 {
+		o.SegCacheMaxBytes = 64 << 20
+	}
+	if o.SessionTimeout <= 0 {
+		o.SessionTimeout = 30 * time.Second
+	}
+	if o.HTTPConfig.Service == "" {
+		o.HTTPConfig.Service = "fstream_broker"
+	}
 	b := &Broker{
 		backend:      o.Backend,
 		catalogGroup: o.Backend.Group([]byte("fstream-catalog")),
 		nodeID:       o.NodeID,
 		address:      o.Address,
 		authFactory:  o.AuthFactory,
+		sessionTTLMS: o.SessionTimeout.Milliseconds(),
+		mw:           httpx.NewMiddleware(o.HTTPConfig),
 		topics:       make(map[string]TopicConfig),
 		partitions:   make(map[string][]*partitionHandle),
-		segCache:     make(map[uint64][]Record),
-		segCacheMax:  128,
+		segCache:     lru.New[uint64, []Record](o.SegCacheMaxItems, o.SegCacheMaxBytes),
+		sealCh:       make(chan sealTask, 256),
+		stopCh:       make(chan struct{}),
 	}
 	if err := b.recoverCatalog(ctx); err != nil {
 		return nil, err
 	}
+	b.wg.Add(1)
+	go b.asyncSealLoop()
+	if o.RetentionSweepInterval > 0 {
+		b.wg.Add(1)
+		go b.retentionLoop(o.RetentionSweepInterval)
+	}
 	return b, nil
+}
+
+func (b *Broker) asyncSealLoop() {
+	defer b.wg.Done()
+	for {
+		select {
+		case <-b.stopCh:
+			return
+		case task := <-b.sealCh:
+			sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_, _ = b.SealAndTierPartition(sctx, task.topic, task.partition, task.coldTier)
+			cancel()
+			if ph, err := b.getPartition(task.topic, task.partition); err == nil {
+				ph.sealing.Store(false)
+			}
+		}
+	}
+}
+
+func (b *Broker) retentionLoop(interval time.Duration) {
+	defer b.wg.Done()
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-b.stopCh:
+			return
+		case <-t.C:
+			rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			for _, tc := range b.ListTopics() {
+				if tc.RetentionMS <= 0 && tc.RetentionBytes <= 0 {
+					continue
+				}
+				for p := 0; p < tc.Partitions; p++ {
+					_, _ = b.EnforceRetention(rctx, tc.Name, p)
+				}
+			}
+			cancel()
+		}
+	}
 }
 
 func (b *Broker) nextReq(op string) string {
@@ -380,6 +483,7 @@ func routePartition(key []byte, n int) int {
 }
 
 // Produce appends a batch of records to a topic partition (or key-routed partition when partition < 0).
+// Auto-sealing into Cold EC Segment Blobs is dispatched asynchronously so Produce tail latency stays flat.
 func (b *Broker) Produce(ctx context.Context, topic string, partition int, requestID string, records []Record) (int, uint64, error) {
 	if len(records) == 0 {
 		return 0, 0, errors.New("empty produce batch")
@@ -409,19 +513,43 @@ func (b *Broker) Produce(ctx context.Context, topic string, partition int, reque
 	}
 	b.totalProduced.Add(uint64(len(records)))
 
-	// Auto-seal hot ring into immutable Frozen/EC Segment Blob once threshold is reached.
+	// Trigger non-blocking async background sealing once hot ring crosses threshold!
 	ph.fsm.mu.RLock()
 	hotCount := len(ph.fsm.hot)
 	ph.fsm.mu.RUnlock()
 	if ph.cfg.SealRecords > 0 && hotCount >= ph.cfg.SealRecords {
-		_, _ = b.SealAndTierPartition(ctx, topic, partition, ph.cfg.AutoTierCold)
+		if ph.sealing.CompareAndSwap(false, true) {
+			select {
+			case b.sealCh <- sealTask{topic: topic, partition: partition, coldTier: ph.cfg.AutoTierCold}:
+			default:
+				ph.sealing.Store(false)
+			}
+		}
 	}
 	return partition, baseOffset, nil
 }
 
-// SealAndTierPartition flushes currently buffered hot records into an immutable FStore Blob
-// (in Cold RS EC Space if coldTier==true and backend supports it), checkpoints RSM metadata,
-// and evicts the sealed records from hot RAM.
+// SendToDLQ routes a failed record to "<sourceTopic>.dlq" (auto-creating the DLQ topic if absent).
+func (b *Broker) SendToDLQ(ctx context.Context, sourceTopic string, rec Record, reason string) (uint64, error) {
+	dlqTopic := sourceTopic + ".dlq"
+	if _, err := b.CreateTopic(ctx, TopicConfig{Name: dlqTopic, Partitions: 1, SealRecords: 1024, AutoTierCold: true}); err != nil {
+		return 0, err
+	}
+	hdrs := make(map[string]string, len(rec.Headers)+2)
+	for k, v := range rec.Headers {
+		hdrs[k] = v
+	}
+	hdrs["x-dlq-source-topic"] = sourceTopic
+	hdrs["x-dlq-reason"] = reason
+	rec.Headers = hdrs
+	rec.DeliverAtMS = 0
+	_, off, err := b.Produce(ctx, dlqTopic, 0, "", []Record{rec})
+	return off, err
+}
+
+// SealAndTierPartition flushes currently buffered hot records into a compressed FST2
+// indexed immutable FStore Blob (in Cold RS EC Space if coldTier==true and backend supports it),
+// checkpoints RSM metadata, and evicts the sealed records from hot RAM.
 func (b *Broker) SealAndTierPartition(ctx context.Context, topic string, partition int, coldTier bool) (*SealedSegment, error) {
 	ph, err := b.getPartition(topic, partition)
 	if err != nil {
@@ -435,10 +563,19 @@ func (b *Broker) SealAndTierPartition(ctx context.Context, topic string, partiti
 	snapshotHot := append([]Record(nil), ph.fsm.hot...)
 	ph.fsm.mu.RUnlock()
 
-	raw := EncodeRecordsBinary(snapshotHot)
+	raw := EncodeSegmentIndexed(snapshotHot, 64)
 	tier := storage.TierHot
 	if coldTier && b.backend.HasColdTier() {
 		tier = storage.TierCold
+	}
+	minTS, maxTS := snapshotHot[0].TimestampMS, snapshotHot[0].TimestampMS
+	for _, r := range snapshotHot[1:] {
+		if r.TimestampMS < minTS {
+			minTS = r.TimestampMS
+		}
+		if r.TimestampMS > maxTS {
+			maxTS = r.TimestampMS
+		}
 	}
 	segName := fmt.Sprintf("fstream-seg-%s-p%d-%d-%d-%d",
 		topic, partition, snapshotHot[0].Offset, snapshotHot[len(snapshotHot)-1].Offset, time.Now().UnixNano())
@@ -446,15 +583,18 @@ func (b *Broker) SealAndTierPartition(ctx context.Context, topic string, partiti
 	if err != nil {
 		return nil, err
 	}
-	b.putSegCache(seqID, snapshotHot)
+	b.segCache.Put(seqID, snapshotHot, estimateRecordsBytes(snapshotHot))
 
 	seg := SealedSegment{
-		BaseOffset:  snapshotHot[0].Offset,
-		EndOffset:   snapshotHot[len(snapshotHot)-1].Offset,
-		BlobSeqID:   seqID,
-		Tier:        tier,
-		ByteLength:  uint64(len(raw)),
-		RecordCount: len(snapshotHot),
+		BaseOffset:   snapshotHot[0].Offset,
+		EndOffset:    snapshotHot[len(snapshotHot)-1].Offset,
+		MinTS:        minTS,
+		MaxTS:        maxTS,
+		BlobSeqID:    seqID,
+		Tier:         tier,
+		ByteLength:   uint64(len(raw)),
+		RecordCount:  len(snapshotHot),
+		SealedUnixMS: time.Now().UnixMilli(),
 	}
 	opRaw, _ := json.Marshal(partOp{Kind: "seal", Segment: &seg})
 	if _, _, err := ph.engine.Submit(ctx, b.nextReq("seal"), opRaw); err != nil {
@@ -468,8 +608,124 @@ func (b *Broker) SealAndTierPartition(ctx context.Context, topic string, partiti
 	return &seg, nil
 }
 
-// Consume fetches up to limit records starting at offset, transparently bridging sealed
-// historical FStore/EC Segment Blobs and live hot records, with optional long-poll tailing.
+// EnforceRetention trims sealed segments violating the topic's RetentionMS or RetentionBytes
+// and physically deletes the reclaimed FStore Hot/Cold Segment Blobs.
+func (b *Broker) EnforceRetention(ctx context.Context, topic string, partition int) (int, error) {
+	ph, err := b.getPartition(topic, partition)
+	if err != nil {
+		return 0, err
+	}
+	cfg := ph.cfg
+	if cfg.RetentionMS <= 0 && cfg.RetentionBytes <= 0 {
+		return 0, nil
+	}
+	nowMS := time.Now().UnixMilli()
+
+	ph.fsm.mu.RLock()
+	segs := append([]SealedSegment(nil), ph.fsm.segments...)
+	ph.fsm.mu.RUnlock()
+	if len(segs) == 0 {
+		return 0, nil
+	}
+
+	var toDrop []SealedSegment
+	var totalBytes int64
+	for _, s := range segs {
+		totalBytes += int64(s.ByteLength)
+	}
+	for _, s := range segs {
+		expiredTTL := cfg.RetentionMS > 0 && s.SealedUnixMS > 0 && (nowMS-s.SealedUnixMS) >= cfg.RetentionMS
+		overBytes := cfg.RetentionBytes > 0 && totalBytes > cfg.RetentionBytes
+		if expiredTTL || overBytes {
+			toDrop = append(toDrop, s)
+			totalBytes -= int64(s.ByteLength)
+		}
+	}
+	if len(toDrop) == 0 {
+		return 0, nil
+	}
+	dropIDs := make([]uint64, len(toDrop))
+	for i, s := range toDrop {
+		dropIDs[i] = s.BlobSeqID
+	}
+	opRaw, _ := json.Marshal(partOp{Kind: "trim", TrimBeforeBlob: dropIDs})
+	if _, _, err := ph.engine.Submit(ctx, b.nextReq("trim"), opRaw); err != nil {
+		return 0, err
+	}
+	for _, s := range toDrop {
+		b.segCache.Delete(s.BlobSeqID)
+		_ = b.backend.DeleteBlob(ctx, s.Tier, s.BlobSeqID)
+	}
+	b.totalTrimmed.Add(uint64(len(toDrop)))
+	return len(toDrop), nil
+}
+
+// OffsetForTime returns the earliest offset in (topic, partition) whose TimestampMS >= tsMS.
+func (b *Broker) OffsetForTime(ctx context.Context, topic string, partition int, tsMS int64) (uint64, error) {
+	ph, err := b.getPartition(topic, partition)
+	if err != nil {
+		return 0, err
+	}
+	var segs []SealedSegment
+	var hot []Record
+	var nextOff uint64
+	if err := ph.engine.Read(ctx, func() error {
+		ph.fsm.mu.RLock()
+		defer ph.fsm.mu.RUnlock()
+		nextOff = ph.fsm.nextOffset
+		segs = append(segs, ph.fsm.segments...)
+		hot = append(hot, ph.fsm.hot...)
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	for _, seg := range segs {
+		if seg.MaxTS > 0 && seg.MaxTS < tsMS {
+			continue
+		}
+		recs, err := b.loadSealedSegment(ctx, seg)
+		if err != nil {
+			return 0, err
+		}
+		for _, r := range recs {
+			if r.TimestampMS >= tsMS {
+				return r.Offset, nil
+			}
+		}
+	}
+	for _, r := range hot {
+		if r.TimestampMS >= tsMS {
+			return r.Offset, nil
+		}
+	}
+	return nextOff, nil
+}
+
+// PartitionOffsets returns (earliestOffset, latestNextOffset) for Kafka ListOffsets / diagnostics.
+func (b *Broker) PartitionOffsets(ctx context.Context, topic string, partition int) (uint64, uint64, error) {
+	ph, err := b.getPartition(topic, partition)
+	if err != nil {
+		return 0, 0, err
+	}
+	var earliest, latest uint64
+	err = ph.engine.Read(ctx, func() error {
+		ph.fsm.mu.RLock()
+		defer ph.fsm.mu.RUnlock()
+		latest = ph.fsm.nextOffset
+		if len(ph.fsm.segments) > 0 {
+			earliest = ph.fsm.segments[0].BaseOffset
+		} else if len(ph.fsm.hot) > 0 {
+			earliest = ph.fsm.hot[0].Offset
+		} else {
+			earliest = latest
+		}
+		return nil
+	})
+	return earliest, latest, err
+}
+
+// Consume fetches up to limit visible records starting at offset, transparently bridging
+// sealed FST2 indexed Cold EC Blobs (via LRU cache or sparse-index Range-Read) and live hot records.
 func (b *Broker) Consume(ctx context.Context, topic string, partition int, offset uint64, limit int, wait time.Duration) ([]Record, uint64, error) {
 	if limit <= 0 {
 		limit = 100
@@ -480,6 +736,7 @@ func (b *Broker) Consume(ctx context.Context, topic string, partition int, offse
 	}
 	deadline := time.Now().Add(wait)
 	for {
+		nowMS := time.Now().UnixMilli()
 		var out []Record
 		var nextOffset uint64
 		var segs []SealedSegment
@@ -495,9 +752,8 @@ func (b *Broker) Consume(ctx context.Context, topic string, partition int, offse
 					segs = append(segs, seg)
 				}
 			}
-			// Collect hot records if offset reaches hot tail.
 			for _, rec := range ph.fsm.hot {
-				if rec.Offset >= offset {
+				if rec.Offset >= offset && (rec.DeliverAtMS == 0 || rec.DeliverAtMS <= nowMS) {
 					out = append(out, rec)
 					if len(out) >= limit {
 						break
@@ -510,25 +766,45 @@ func (b *Broker) Consume(ctx context.Context, topic string, partition int, offse
 			return nil, 0, err
 		}
 
-		// Read historical sealed segments from immutable cache or FStore (Hot or Cold EC Blobs).
 		if len(segs) > 0 {
 			var hist []Record
 			for _, seg := range segs {
+				need := limit - len(hist)
+				if need <= 0 {
+					break
+				}
+				// Fast path 1: LRU cache hit
+				if cached, ok := b.segCache.Get(seg.BlobSeqID); ok {
+					idx := sort.Search(len(cached), func(i int) bool { return cached[i].Offset >= offset })
+					for ; idx < len(cached) && len(hist) < limit; idx++ {
+						r := cached[idx]
+						if r.DeliverAtMS == 0 || r.DeliverAtMS <= nowMS {
+							hist = append(hist, r)
+						}
+					}
+					continue
+				}
+				// Fast path 2: FST2 sparse-index Range-Read (avoids reading whole large Cold EC Blob!)
+				if seg.ByteLength > 32<<10 {
+					if partRecs, usedIndex, rerr := ReadSegmentRange(ctx, b.backend, seg.Tier, seg.BlobSeqID, seg.ByteLength, offset, need); rerr == nil && usedIndex {
+						for _, r := range partRecs {
+							if r.DeliverAtMS == 0 || r.DeliverAtMS <= nowMS {
+								hist = append(hist, r)
+							}
+						}
+						continue
+					}
+				}
 				segRecs, rerr := b.loadSealedSegment(ctx, seg)
 				if rerr != nil {
 					return nil, 0, fmt.Errorf("read sealed segment blob %d (%s): %w", seg.BlobSeqID, seg.Tier, rerr)
 				}
-				// Binary search first record with Offset >= offset (O(log N)).
 				idx := sort.Search(len(segRecs), func(i int) bool { return segRecs[i].Offset >= offset })
-				if idx < len(segRecs) {
-					take := len(segRecs) - idx
-					if len(hist)+take > limit {
-						take = limit - len(hist)
+				for ; idx < len(segRecs) && len(hist) < limit; idx++ {
+					r := segRecs[idx]
+					if r.DeliverAtMS == 0 || r.DeliverAtMS <= nowMS {
+						hist = append(hist, r)
 					}
-					hist = append(hist, segRecs[idx:idx+take]...)
-				}
-				if len(hist) >= limit {
-					break
 				}
 			}
 			if len(hist) < limit && len(out) > 0 {
@@ -562,37 +838,35 @@ func (b *Broker) Consume(ctx context.Context, topic string, partition int, offse
 	}
 }
 
-func (b *Broker) putSegCache(seqID uint64, recs []Record) {
-	b.segCacheMu.Lock()
-	if len(b.segCache) >= b.segCacheMax {
-		clear(b.segCache)
+func estimateRecordsBytes(recs []Record) int64 {
+	var total int64 = 64
+	for _, r := range recs {
+		total += int64(48 + len(r.Key) + len(r.Value))
 	}
-	b.segCache[seqID] = recs
-	b.segCacheMu.Unlock()
+	return total
 }
 
 func (b *Broker) loadSealedSegment(ctx context.Context, seg SealedSegment) ([]Record, error) {
-	b.segCacheMu.RLock()
-	if recs, ok := b.segCache[seg.BlobSeqID]; ok {
-		b.segCacheMu.RUnlock()
+	if recs, ok := b.segCache.Get(seg.BlobSeqID); ok {
 		return recs, nil
 	}
-	b.segCacheMu.RUnlock()
-
 	raw, err := b.backend.ReadBlob(ctx, seg.Tier, seg.BlobSeqID)
 	if err != nil {
 		return nil, err
 	}
 	var recs []Record
-	if len(raw) >= 4 && string(raw[:4]) == segMagic {
+	switch {
+	case len(raw) >= 4 && string(raw[:4]) == segMagicV2:
+		recs, err = DecodeSegmentIndexed(raw)
+	case len(raw) >= 4 && string(raw[:4]) == segMagic:
 		recs, err = DecodeRecordsBinary(raw)
-	} else {
+	default:
 		err = json.Unmarshal(raw, &recs)
 	}
 	if err != nil {
 		return nil, err
 	}
-	b.putSegCache(seg.BlobSeqID, recs)
+	b.segCache.Put(seg.BlobSeqID, recs, estimateRecordsBytes(recs))
 	return recs, nil
 }
 
@@ -600,7 +874,64 @@ func (b *Broker) cgGroup(group string) storage.Group {
 	return b.backend.Group([]byte("fstream-cg:" + group))
 }
 
-// JoinGroup registers a consumer member and computes a deterministic round-robin partition assignment.
+// stickyRebalance preserves existing partition ownership for surviving members
+// and balances remaining partitions evenly to minimize consumer churn.
+func stickyRebalance(members []string, numPartitions int, prev map[string][]int) map[string][]int {
+	sort.Strings(members)
+	out := make(map[string][]int, len(members))
+	if len(members) == 0 {
+		return out
+	}
+	memberSet := make(map[string]bool, len(members))
+	for _, m := range members {
+		memberSet[m] = true
+		out[m] = nil
+	}
+	targetMax := (numPartitions + len(members) - 1) / len(members)
+	assigned := make([]bool, numPartitions)
+	for _, m := range members {
+		for _, p := range prev[m] {
+			if p >= 0 && p < numPartitions && !assigned[p] && len(out[m]) < targetMax {
+				out[m] = append(out[m], p)
+				assigned[p] = true
+			}
+		}
+	}
+	for p := 0; p < numPartitions; p++ {
+		if assigned[p] {
+			continue
+		}
+		// Pick member with fewest partitions so far
+		best := members[0]
+		for _, m := range members[1:] {
+			if len(out[m]) < len(out[best]) {
+				best = m
+			}
+		}
+		out[best] = append(out[best], p)
+	}
+	for m := range out {
+		sort.Ints(out[m])
+	}
+	return out
+}
+
+func (b *Broker) pruneExpiredMembers(st *ConsumerGroupState, nowMS int64) bool {
+	ttl := st.SessionTimeoutMS
+	if ttl <= 0 {
+		ttl = b.sessionTTLMS
+	}
+	changed := false
+	for m, last := range st.Members {
+		if nowMS-last > ttl {
+			delete(st.Members, m)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// JoinGroup registers a consumer member, prunes expired sessions, and runs Sticky Rebalance.
 func (b *Broker) JoinGroup(ctx context.Context, group, memberID, topic string) (ConsumerGroupState, error) {
 	if group == "" || memberID == "" || topic == "" {
 		return ConsumerGroupState{}, errors.New("group, member_id, and topic are required")
@@ -613,16 +944,17 @@ func (b *Broker) JoinGroup(ctx context.Context, group, memberID, topic string) (
 	}
 	g := b.cgGroup(group)
 	key := []byte("state")
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 6; attempt++ {
 		raw, exists, err := g.Get(ctx, key)
 		if err != nil {
 			return ConsumerGroupState{}, err
 		}
 		st := ConsumerGroupState{
-			Group:       group,
-			Members:     make(map[string]int64),
-			Assignments: make(map[string][]int),
-			Offsets:     make(map[string]uint64),
+			Group:            group,
+			Topic:            topic,
+			SessionTimeoutMS: b.sessionTTLMS,
+			Members:          make(map[string]int64),
+			Assignments:      make(map[string][]int),
 		}
 		cmp := storage.Compare{Key: key}
 		if exists {
@@ -633,21 +965,21 @@ func (b *Broker) JoinGroup(ctx context.Context, group, memberID, topic string) (
 		} else {
 			cmp.Exists = storage.BoolPtr(false)
 		}
-		st.Generation++
+		nowMS := time.Now().UnixMilli()
 		if st.Members == nil {
 			st.Members = make(map[string]int64)
 		}
-		st.Members[memberID] = time.Now().UnixMilli()
+		b.pruneExpiredMembers(&st, nowMS)
+		st.Topic = topic
+		st.SessionTimeoutMS = b.sessionTTLMS
+		st.Generation++
+		st.Members[memberID] = nowMS
+
 		members := make([]string, 0, len(st.Members))
 		for m := range st.Members {
 			members = append(members, m)
 		}
-		sort.Strings(members)
-		st.Assignments = make(map[string][]int, len(members))
-		for p := 0; p < tcfg.Partitions; p++ {
-			owner := members[p%len(members)]
-			st.Assignments[owner] = append(st.Assignments[owner], p)
-		}
+		st.Assignments = stickyRebalance(members, tcfg.Partitions, st.Assignments)
 		nextRaw, _ := json.Marshal(st)
 		res, err := g.ConditionalWrite(ctx, b.nextReq("cg-join"),
 			[]storage.Compare{cmp},
@@ -658,53 +990,137 @@ func (b *Broker) JoinGroup(ctx context.Context, group, memberID, topic string) (
 			return ConsumerGroupState{}, err
 		}
 		if res.Matched {
-			return st, nil
+			return b.attachGroupOffsets(ctx, group, st)
 		}
 	}
 	return ConsumerGroupState{}, storage.ErrConflict
 }
 
-func (b *Broker) CommitOffset(ctx context.Context, group, topic string, partition int, nextOffset uint64) error {
+// Heartbeat refreshes a consumer member's liveness timestamp and rebalances if peers expired.
+func (b *Broker) Heartbeat(ctx context.Context, group, memberID string) (ConsumerGroupState, error) {
 	g := b.cgGroup(group)
 	key := []byte("state")
-	offsetKey := fmt.Sprintf("%s:%d", topic, partition)
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 6; attempt++ {
 		raw, exists, err := g.Get(ctx, key)
 		if err != nil {
-			return err
+			return ConsumerGroupState{}, err
 		}
-		st := ConsumerGroupState{
-			Group:   group,
-			Members: make(map[string]int64),
-			Offsets: make(map[string]uint64),
+		if !exists {
+			return ConsumerGroupState{}, storage.ErrNotFound
 		}
-		cmp := storage.Compare{Key: key}
-		if exists {
-			_ = json.Unmarshal(raw, &st)
-			cmp.Exists = storage.BoolPtr(true)
-			cmp.Value = raw
-			cmp.CompareValue = true
-		} else {
-			cmp.Exists = storage.BoolPtr(false)
+		var st ConsumerGroupState
+		if err := json.Unmarshal(raw, &st); err != nil {
+			return ConsumerGroupState{}, err
 		}
-		if st.Offsets == nil {
-			st.Offsets = make(map[string]uint64)
+		nowMS := time.Now().UnixMilli()
+		if st.Members == nil {
+			st.Members = make(map[string]int64)
 		}
-		st.Offsets[offsetKey] = nextOffset
+		st.Members[memberID] = nowMS
+		pruned := b.pruneExpiredMembers(&st, nowMS)
+		if pruned {
+			st.Generation++
+			b.mu.RLock()
+			tcfg, ok := b.topics[st.Topic]
+			b.mu.RUnlock()
+			if ok {
+				members := make([]string, 0, len(st.Members))
+				for m := range st.Members {
+					members = append(members, m)
+				}
+				st.Assignments = stickyRebalance(members, tcfg.Partitions, st.Assignments)
+			}
+		}
 		nextRaw, _ := json.Marshal(st)
-		res, err := g.ConditionalWrite(ctx, b.nextReq("cg-commit"),
-			[]storage.Compare{cmp},
+		res, err := g.ConditionalWrite(ctx, b.nextReq("cg-hb"),
+			[]storage.Compare{{Key: key, Exists: storage.BoolPtr(true), Value: raw, CompareValue: true}},
 			[]storage.Mutation{{Key: key, Value: nextRaw}},
 			nil,
 		)
 		if err != nil {
-			return err
+			return ConsumerGroupState{}, err
 		}
 		if res.Matched {
-			return nil
+			return b.attachGroupOffsets(ctx, group, st)
 		}
 	}
-	return storage.ErrConflict
+	return ConsumerGroupState{}, storage.ErrConflict
+}
+
+// LeaveGroup explicitly removes a consumer member and immediately triggers sticky rebalance.
+func (b *Broker) LeaveGroup(ctx context.Context, group, memberID string) (ConsumerGroupState, error) {
+	g := b.cgGroup(group)
+	key := []byte("state")
+	for attempt := 0; attempt < 6; attempt++ {
+		raw, exists, err := g.Get(ctx, key)
+		if err != nil {
+			return ConsumerGroupState{}, err
+		}
+		if !exists {
+			return ConsumerGroupState{}, storage.ErrNotFound
+		}
+		var st ConsumerGroupState
+		if err := json.Unmarshal(raw, &st); err != nil {
+			return ConsumerGroupState{}, err
+		}
+		delete(st.Members, memberID)
+		st.Generation++
+		b.mu.RLock()
+		tcfg, ok := b.topics[st.Topic]
+		b.mu.RUnlock()
+		if ok {
+			members := make([]string, 0, len(st.Members))
+			for m := range st.Members {
+				members = append(members, m)
+			}
+			st.Assignments = stickyRebalance(members, tcfg.Partitions, st.Assignments)
+		}
+		nextRaw, _ := json.Marshal(st)
+		res, err := g.ConditionalWrite(ctx, b.nextReq("cg-leave"),
+			[]storage.Compare{{Key: key, Exists: storage.BoolPtr(true), Value: raw, CompareValue: true}},
+			[]storage.Mutation{{Key: key, Value: nextRaw}},
+			nil,
+		)
+		if err != nil {
+			return ConsumerGroupState{}, err
+		}
+		if res.Matched {
+			return b.attachGroupOffsets(ctx, group, st)
+		}
+	}
+	return ConsumerGroupState{}, storage.ErrConflict
+}
+
+// CommitOffset writes each partition's offset to its own FMeta sub-key ("offset/<topic>/<partition>")
+// so concurrent consumers across partitions never contend on a single group state CAS key!
+func (b *Broker) CommitOffset(ctx context.Context, group, topic string, partition int, nextOffset uint64) error {
+	g := b.cgGroup(group)
+	key := []byte(fmt.Sprintf("offset/%s/%d", topic, partition))
+	_, err := g.Write(ctx, b.nextReq("cg-commit"), []storage.Mutation{
+		{Key: key, Value: []byte(strconv.FormatUint(nextOffset, 10))},
+	})
+	return err
+}
+
+func (b *Broker) attachGroupOffsets(ctx context.Context, group string, st ConsumerGroupState) (ConsumerGroupState, error) {
+	if st.Offsets == nil {
+		st.Offsets = make(map[string]uint64)
+	}
+	rows, err := b.cgGroup(group).Scan(ctx, storage.ScanOptions{Prefix: []byte("offset/"), Limit: 1024})
+	if err != nil {
+		return st, err
+	}
+	for _, r := range rows {
+		rest := strings.TrimPrefix(string(r.Key), "offset/")
+		if idx := strings.LastIndexByte(rest, '/'); idx > 0 {
+			topic := rest[:idx]
+			part := rest[idx+1:]
+			if v, perr := strconv.ParseUint(string(r.Value), 10, 64); perr == nil {
+				st.Offsets[topic+":"+part] = v
+			}
+		}
+	}
+	return st, nil
 }
 
 func (b *Broker) GroupState(ctx context.Context, group string) (ConsumerGroupState, error) {
@@ -712,17 +1128,35 @@ func (b *Broker) GroupState(ctx context.Context, group string) (ConsumerGroupSta
 	if err != nil {
 		return ConsumerGroupState{}, err
 	}
-	if !ok {
-		return ConsumerGroupState{}, storage.ErrNotFound
+	st := ConsumerGroupState{
+		Group:       group,
+		Members:     make(map[string]int64),
+		Assignments: make(map[string][]int),
+		Offsets:     make(map[string]uint64),
 	}
-	var st ConsumerGroupState
-	if err := json.Unmarshal(raw, &st); err != nil {
+	if ok {
+		if err := json.Unmarshal(raw, &st); err != nil {
+			return ConsumerGroupState{}, err
+		}
+	}
+	st, err = b.attachGroupOffsets(ctx, group, st)
+	if err != nil {
 		return ConsumerGroupState{}, err
+	}
+	if !ok && len(st.Offsets) == 0 {
+		return ConsumerGroupState{}, storage.ErrNotFound
 	}
 	return st, nil
 }
 
 func (b *Broker) Close(ctx context.Context) error {
+	select {
+	case <-b.stopCh:
+	default:
+		close(b.stopCh)
+	}
+	b.wg.Wait()
+
 	b.mu.Lock()
 	all := make([]*partitionHandle, 0)
 	for _, parts := range b.partitions {
@@ -740,6 +1174,13 @@ func (b *Broker) Close(ctx context.Context) error {
 
 // SimulateCrash abruptly drops all partition engines without flushing close, for failover tests.
 func (b *Broker) SimulateCrash() {
+	select {
+	case <-b.stopCh:
+	default:
+		close(b.stopCh)
+	}
+	b.wg.Wait()
+
 	b.mu.Lock()
 	all := make([]*partitionHandle, 0)
 	for _, parts := range b.partitions {
@@ -751,6 +1192,24 @@ func (b *Broker) SimulateCrash() {
 	}
 }
 
+func (b *Broker) writeLeaderRedirectOrError(w http.ResponseWriter, r *http.Request, topic string, p int, err error, fallbackCode int) {
+	if errors.Is(err, authority.ErrNotLeader) || errors.Is(err, authority.ErrStaleTerm) || errors.Is(err, storage.ErrConflict) {
+		if ph, perr := b.getPartition(topic, p); perr == nil {
+			if info, ok, lerr := ph.engine.LeaderInfo(r.Context()); lerr == nil && ok && info.Address != "" && info.Address != b.address {
+				target := info.Address
+				if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+					target = "http://" + target
+				}
+				w.Header().Set("X-FStream-Leader", info.Address)
+				w.Header().Set("Location", target+r.URL.RequestURI())
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
+		}
+	}
+	http.Error(w, err.Error(), fallbackCode)
+}
+
 func (b *Broker) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -758,9 +1217,15 @@ func (b *Broker) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
+		cs := b.segCache.Stats()
 		fmt.Fprintf(w, "fstream_produced_records_total %d\n", b.totalProduced.Load())
 		fmt.Fprintf(w, "fstream_consumed_records_total %d\n", b.totalConsumed.Load())
 		fmt.Fprintf(w, "fstream_cold_tiered_segments_total %d\n", b.totalTiered.Load())
+		fmt.Fprintf(w, "fstream_retention_trimmed_segments_total %d\n", b.totalTrimmed.Load())
+		fmt.Fprintf(w, "fstream_seg_cache_hits_total %d\n", cs.Hits)
+		fmt.Fprintf(w, "fstream_seg_cache_misses_total %d\n", cs.Misses)
+		fmt.Fprintf(w, "fstream_seg_cache_bytes %d\n", cs.Bytes)
+		b.mw.WritePrometheusMetrics(w)
 	})
 	mux.HandleFunc("GET /v1/topics", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"topics": b.ListTopics()})
@@ -793,13 +1258,18 @@ func (b *Broker) Handler() http.Handler {
 		if req.Partition != nil {
 			p = *req.Partition
 		}
-		part, base, err := b.Produce(r.Context(), r.PathValue("topic"), p, req.RequestID, req.Records)
+		topic := r.PathValue("topic")
+		part, base, err := b.Produce(r.Context(), topic, p, req.RequestID, req.Records)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			rp := p
+			if rp < 0 {
+				rp = 0
+			}
+			b.writeLeaderRedirectOrError(w, r, topic, rp, err, http.StatusBadRequest)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"topic":       r.PathValue("topic"),
+			"topic":       topic,
 			"partition":   part,
 			"base_offset": base,
 			"count":       len(req.Records),
@@ -814,15 +1284,69 @@ func (b *Broker) Handler() http.Handler {
 		off, _ := strconv.ParseUint(r.URL.Query().Get("offset"), 10, 64)
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		waitMS, _ := strconv.Atoi(r.URL.Query().Get("wait_ms"))
-		recs, highWatermark, err := b.Consume(r.Context(), r.PathValue("topic"), p, off, limit, time.Duration(waitMS)*time.Millisecond)
+		topic := r.PathValue("topic")
+		recs, highWatermark, err := b.Consume(r.Context(), topic, p, off, limit, time.Duration(waitMS)*time.Millisecond)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
+			b.writeLeaderRedirectOrError(w, r, topic, p, err, http.StatusNotFound)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"records":        recs,
 			"high_watermark": highWatermark,
 		})
+	})
+	mux.HandleFunc("GET /v1/topics/{topic}/partitions/{p}/subscribe", func(w http.ResponseWriter, r *http.Request) {
+		p, err := strconv.Atoi(r.PathValue("p"))
+		if err != nil {
+			http.Error(w, "invalid partition", http.StatusBadRequest)
+			return
+		}
+		off, _ := strconv.ParseUint(r.URL.Query().Get("offset"), 10, 64)
+		maxEvents, _ := strconv.Atoi(r.URL.Query().Get("max_events"))
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		flusher, _ := w.(http.Flusher)
+		sent := 0
+		for {
+			recs, _, cerr := b.Consume(r.Context(), r.PathValue("topic"), p, off, 64, 1500*time.Millisecond)
+			if cerr != nil {
+				return
+			}
+			for _, rec := range recs {
+				raw, _ := json.Marshal(rec)
+				fmt.Fprintf(w, "id: %d\ndata: %s\n\n", rec.Offset, raw)
+				off = rec.Offset + 1
+				sent++
+				if maxEvents > 0 && sent >= maxEvents {
+					if flusher != nil {
+						flusher.Flush()
+					}
+					return
+				}
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+			}
+		}
+	})
+	mux.HandleFunc("GET /v1/topics/{topic}/partitions/{p}/offset-for-time", func(w http.ResponseWriter, r *http.Request) {
+		p, err := strconv.Atoi(r.PathValue("p"))
+		if err != nil {
+			http.Error(w, "invalid partition", http.StatusBadRequest)
+			return
+		}
+		tsMS, _ := strconv.ParseInt(r.URL.Query().Get("ts_ms"), 10, 64)
+		off, err := b.OffsetForTime(r.Context(), r.PathValue("topic"), p, tsMS)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"offset": off})
 	})
 	mux.HandleFunc("POST /v1/topics/{topic}/partitions/{p}/tier", func(w http.ResponseWriter, r *http.Request) {
 		p, err := strconv.Atoi(r.PathValue("p"))
@@ -838,6 +1362,19 @@ func (b *Broker) Handler() http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"segment": seg})
 	})
+	mux.HandleFunc("POST /v1/topics/{topic}/partitions/{p}/retention", func(w http.ResponseWriter, r *http.Request) {
+		p, err := strconv.Atoi(r.PathValue("p"))
+		if err != nil {
+			http.Error(w, "invalid partition", http.StatusBadRequest)
+			return
+		}
+		trimmed, err := b.EnforceRetention(r.Context(), r.PathValue("topic"), p)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"trimmed_segments": trimmed})
+	})
 	mux.HandleFunc("POST /v1/groups/{group}/join", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			MemberID string `json:"member_id"`
@@ -850,6 +1387,36 @@ func (b *Broker) Handler() http.Handler {
 		st, err := b.JoinGroup(r.Context(), r.PathValue("group"), req.MemberID, req.Topic)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(st)
+	})
+	mux.HandleFunc("POST /v1/groups/{group}/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			MemberID string `json:"member_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		st, err := b.Heartbeat(r.Context(), r.PathValue("group"), req.MemberID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(st)
+	})
+	mux.HandleFunc("POST /v1/groups/{group}/leave", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			MemberID string `json:"member_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		st, err := b.LeaveGroup(r.Context(), r.PathValue("group"), req.MemberID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(st)
@@ -878,5 +1445,5 @@ func (b *Broker) Handler() http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(st)
 	})
-	return mux
+	return b.mw.Wrap(mux)
 }

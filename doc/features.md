@@ -16,3 +16,15 @@
 ## 二、一致性语义
 - **分区内严格 FIFO 有序**：同一分区内所有消费端观察到完全一致的 `Offset` 序列。
 - **At-Least-Once / 幂等 Exactly-Once 生产**：携带稳定 `request_id` 可确保网络抖动重试零重复写入。
+
+
+---
+
+## v2 生产化增强特性（2026-12）
+
+- **异步后台冷分层（非阻塞 `Produce`）**：达到 `SealRecords` 水位后通过非阻塞信号唤醒后台 Sealer 协程执行 Cold EC 落盘与 Checkpoint，消除同步写路径长尾 P99 尖刺。
+- **`FST2` 压缩稀疏索引段与冷读 Range-Read**：冷段采用分块 Deflate 压缩 + 尾部稀疏 Offset/Timestamp 索引；大冷段消费通过 `ReadBlobRange` 仅读取目标块，配合字节预算 `pkg/lru` 缓存避免整段反序列化。
+- **TTL / 容量 Retention 物理空间回收**：支持 Topic 级 `RetentionMS` / `RetentionBytes` 与定期 Sweeper（`EnforceRetention` + `POST .../retention`），通过 RSM `"trim"` 与 `DeleteBlob` 物理释放 FStore 空间。
+- **Consumer Group 生产化升级**：新增 `Heartbeat` / `LeaveGroup` API、Session 超时自动剔除与 **Sticky 粘性 Rebalance**；将各分区 Offset 拆分为独立子 Key（`offset/<topic>/<partition>`），彻底消除跨分区并发提交 CAS 冲突。
+- **延时消息、DLQ 与按时间戳 Seek**：支持 `Record.DeliverAtMS` 延时可见、`SendToDLQ()` 死信路由及 `OffsetForTime()`（`GET .../offset-for-time`）。
+- **多 Broker 路由重定向 + SSE 实时流 + Kafka TCP 线协议**：非 Leader 节点自动查询 `LeaderInfo` 返回 `307 Temporary Redirect` + `X-FStream-Leader`；新增 `GET .../subscribe` SSE 实时推送；新增内置 Kafka 二进制 TCP 协议网关（`--kafka-listen=:9092`，支持 `ApiVersions`/`Metadata`/`Produce`/`Fetch`/`ListOffsets`/`OffsetCommit`/`OffsetFetch`）；CLI 支持 `--authority=fha`、`httpx` 鉴权限流与 `Dockerfile`/`docker-compose.yml`。
